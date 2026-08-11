@@ -138,7 +138,12 @@ let initialTurnTime = 0.0;
 let initialMouseX = 0;
 let initialMouseY = 0;
 let hasDragged = false;
-let lastCheckedEditorTime = 0.0;
+
+// Editor auto-play note scheduling (audio-clock accurate, not frame-clock)
+let editorNoteCursor = 1;            // next editorTracks index awaiting scheduling
+let editorPendingBlips = [];         // { src, endTime } already queued in the audio graph
+const EDITOR_SCHEDULE_AHEAD = 0.25;  // song-seconds of notes to pre-schedule each frame
+const EDITOR_START_LEAD = 0.06;      // context-seconds of pre-roll before music actually starts
 
 function getLocalPlayerName() {
     if (localId && players[localId] && players[localId].name) {
@@ -153,7 +158,11 @@ function getSongTime(wallNow = (audioContext ? audioContext.currentTime : 0)) {
 
 function getEditorSongTime(wallNow = (audioContext ? audioContext.currentTime : 0)) {
     if (!editorIsPlaying) return editorCurrentTime;
-    return editorSongAtPlayStart + (wallNow - editorPlayWallTime) * editorPlaybackRate;
+    // Playback is anchored to an exact future start instant, so clamp during the pre-roll
+    return Math.max(
+        editorSongAtPlayStart,
+        editorSongAtPlayStart + (wallNow - editorPlayWallTime) * editorPlaybackRate
+    );
 }
 
 function clampPlaybackRate(rate) {
@@ -1268,9 +1277,11 @@ function ensureFeedbackAudio() {
     return true;
 }
 
-function playBufferedBlip(buffer, playbackRate = 1.0, gain = 1.0) {
-    if (!ensureFeedbackAudio() || !buffer) return;
+/** `when` (AudioContext time) schedules the blip precisely; omit it for immediate playback. */
+function playBufferedBlip(buffer, playbackRate = 1.0, gain = 1.0, when = null) {
+    if (!ensureFeedbackAudio() || !buffer) return null;
     const now = audioContext.currentTime;
+    const startAt = (when == null) ? now : Math.max(now, when);
     const src = audioContext.createBufferSource();
     const env = audioContext.createGain();
     src.buffer = buffer;
@@ -1278,16 +1289,17 @@ function playBufferedBlip(buffer, playbackRate = 1.0, gain = 1.0) {
     env.gain.value = gain;
     src.connect(env);
     env.connect(feedbackBus);
-    src.start(now);
-    src.stop(now + buffer.duration / Math.max(0.01, playbackRate) + 0.02);
+    src.start(startAt);
+    src.stop(startAt + buffer.duration / Math.max(0.01, playbackRate) + 0.02);
     src.onended = () => {
         try { src.disconnect(); } catch (e) {}
         try { env.disconnect(); } catch (e) {}
     };
+    return src;
 }
 
-function playLocalTurnFeedback(judgment, turnIndex) {
-    if (!audioContext) return;
+function playLocalTurnFeedback(judgment, turnIndex, when = null) {
+    if (!audioContext) return null;
 
     // Pitch via playbackRate against a 440Hz-ish base buffer, matching melody when available
     const baseFreq = (typeof turnIndex === 'number' && precalculatedPitches[turnIndex])
@@ -1311,10 +1323,10 @@ function playLocalTurnFeedback(judgment, turnIndex) {
         gain = 0.7;
     }
 
-    if (!ensureFeedbackAudio()) return;
+    if (!ensureFeedbackAudio()) return null;
     const refFreq = kind === 'excellent' ? 660 : (kind === 'soft' ? 330 : 440);
     const rate = Math.max(0.5, Math.min(2.0, targetFreq / refFreq));
-    playBufferedBlip(feedbackBuffers[kind], rate, gain);
+    return playBufferedBlip(feedbackBuffers[kind], rate, gain, when);
 }
 
 // Handle tab visibility changes to prevent stale UI state when waking up
@@ -1904,20 +1916,9 @@ function gameLoop() {
                 editorCurrentTime = maxDur;
             }
             
-            // Auto-play turns feedback sound (only notes crossed since last frame)
-            if (editorTracks.length > 1 && editorCurrentTime > lastCheckedEditorTime) {
-                const fromIdx = findPathIndexAtTime(editorTracks, lastCheckedEditorTime) + 1;
-                const toIdx = findPathIndexAtTime(editorTracks, editorCurrentTime);
-                for (let idx = Math.max(1, fromIdx); idx <= toIdx; idx++) {
-                    const tp = editorTracks[idx];
-                    if (tp.time > lastCheckedEditorTime && tp.time <= editorCurrentTime) {
-                        playLocalTurnFeedback('excellent', idx);
-                    }
-                }
-            }
-            
-            lastCheckedEditorTime = editorCurrentTime;
-            
+            // Auto-play note feedback runs on the audio clock, pre-scheduled ahead of the playhead
+            scheduleEditorNoteFeedback(now, editorCurrentTime);
+
             // Update timeline UI
             const editorTimeline = document.getElementById('editor-timeline');
             if (editorTimeline) editorTimeline.value = editorCurrentTime;
@@ -2775,7 +2776,7 @@ async function enterEditorMode(songId, existingMap = null) {
     editorIsPlaying = false;
     editorZoomScale = 1.0;
     draggedTurnIndex = null;
-    lastCheckedEditorTime = 0.0;
+    resetEditorNoteScheduler(0);
 
     document.getElementById('editor-controls').style.display = 'flex';
     songSelection.style.display = 'none';
@@ -2819,6 +2820,58 @@ function editorExit() {
     renderSongsList();
 }
 
+/**
+ * Song time -> AudioContext time. Exact inverse of getEditorSongTime(), which is only true
+ * because playback is anchored to a known future instant instead of "whenever start() fired".
+ */
+function editorSongTimeToContextTime(songT) {
+    return editorPlayWallTime + (songT - editorSongAtPlayStart) / editorPlaybackRate;
+}
+
+function cancelEditorScheduledNotes() {
+    editorPendingBlips.forEach(b => { try { b.src.stop(); } catch (e) {} });
+    editorPendingBlips.length = 0;
+}
+
+/** Drop queued blips and re-point the cursor at the first note after `fromSongTime`. */
+function resetEditorNoteScheduler(fromSongTime) {
+    cancelEditorScheduledNotes();
+    editorNoteCursor = 1;
+    while (editorNoteCursor < editorTracks.length && editorTracks[editorNoteCursor].time <= fromSongTime) {
+        editorNoteCursor++;
+    }
+}
+
+/**
+ * Queue upcoming note blips at their exact audio-clock time.
+ * Firing a blip from the rAF frame that first observes the note passing makes every hit
+ * 0-16ms late (worse on dropped frames) and jittery, which reads as the chart drifting
+ * against the music. Scheduling ahead on the audio clock is sample-accurate instead.
+ */
+function scheduleEditorNoteFeedback(nowContextTime, songTime) {
+    if (!editorIsPlaying || !ensureFeedbackAudio()) return;
+
+    const horizon = songTime + EDITOR_SCHEDULE_AHEAD;
+    while (editorNoteCursor < editorTracks.length) {
+        const tp = editorTracks[editorNoteCursor];
+        if (tp.time > horizon) break;
+        const when = editorSongTimeToContextTime(tp.time);
+        // Skip notes whose moment already passed (e.g. dragged behind the playhead)
+        if (when >= nowContextTime - 0.02) {
+            const src = playLocalTurnFeedback('excellent', editorNoteCursor, when);
+            if (src) {
+                const dur = src.buffer.duration / Math.max(0.01, src.playbackRate.value);
+                editorPendingBlips.push({ src, endTime: when + dur + 0.05 });
+            }
+        }
+        editorNoteCursor++;
+    }
+
+    if (editorPendingBlips.length) {
+        editorPendingBlips = editorPendingBlips.filter(b => b.endTime > nowContextTime);
+    }
+}
+
 function editorPlay() {
     if (editorIsPlaying || !loadedAudioBuffer || !audioContext) return;
     if (editorCurrentTime >= loadedAudioBuffer.duration) {
@@ -2834,11 +2887,15 @@ function editorPlay() {
     editorAudioSource.connect(musicGainNode);
     musicGainNode.connect(audioContext.destination);
     
-    editorAudioSource.start(0, editorCurrentTime);
+    // Anchor to an exact future instant: start(0, ...) begins at the next render quantum,
+    // so sampling currentTime afterwards would leave the song-time mapping a few ms off.
+    const startAt = audioContext.currentTime + EDITOR_START_LEAD;
+    editorAudioSource.start(startAt, editorCurrentTime);
     editorSongAtPlayStart = editorCurrentTime;
-    editorPlayWallTime = audioContext.currentTime;
+    editorPlayWallTime = startAt;
     editorIsPlaying = true;
-    
+    resetEditorNoteScheduler(editorCurrentTime);
+
     document.getElementById('editor-play-btn').textContent = "⏸️";
 }
 
@@ -2849,6 +2906,7 @@ function editorPause() {
         if (editorAudioSource) editorAudioSource.stop();
     } catch(e) {}
     editorIsPlaying = false;
+    cancelEditorScheduledNotes();
     
     document.getElementById('editor-play-btn').textContent = "▶️";
 }
@@ -2856,8 +2914,8 @@ function editorPause() {
 function editorSeek(targetTime) {
     const maxDur = loadedAudioBuffer ? loadedAudioBuffer.duration : 100;
     editorCurrentTime = Math.max(0, Math.min(maxDur, targetTime));
-    lastCheckedEditorTime = editorCurrentTime;
-    
+    resetEditorNoteScheduler(editorCurrentTime);
+
     const editorTimeline = document.getElementById('editor-timeline');
     if (editorTimeline) editorTimeline.value = editorCurrentTime;
     const timeCurrent = document.getElementById('editor-time-current');
@@ -2876,9 +2934,10 @@ function editorSeek(targetTime) {
         editorAudioSource.connect(musicGainNode);
         musicGainNode.connect(audioContext.destination);
         
-        editorAudioSource.start(0, editorCurrentTime);
+        const startAt = audioContext.currentTime + EDITOR_START_LEAD;
+        editorAudioSource.start(startAt, editorCurrentTime);
         editorSongAtPlayStart = editorCurrentTime;
-        editorPlayWallTime = audioContext.currentTime;
+        editorPlayWallTime = startAt;
     }
 }
 
@@ -2906,6 +2965,9 @@ function sortAndRebuildDirections() {
         if (i === 0) editorPath2D.moveTo(editorTracks[i].x, editorTracks[i].y);
         else editorPath2D.lineTo(editorTracks[i].x, editorTracks[i].y);
     }
+
+    // Indices shifted — requeue against the rebuilt chart so pending blips match it
+    if (editorIsPlaying) resetEditorNoteScheduler(getEditorSongTime());
 }
 
 function getEditorPositionAtTime(time) {
