@@ -629,6 +629,10 @@ function initWebSocket() {
                             // Only update turnIndex if defined (MISS doesn't include it)
                             if (data.turnIndex !== undefined) {
                                 players[data.id].turnIndex = data.turnIndex;
+                                // Re-anchor on the turn point too: while spectating this player may be
+                                // the camera/reference runner, and turnIndex alone leaves it drifting
+                                // in whatever direction the last known anchor pointed.
+                                placePlayerOnTrackAtTurn(players[data.id], precalculatedTracks[data.id], data.turnIndex);
                             }
                         }
                         if (judgment !== 'MISS' && judgment !== 'Fast' && judgment !== 'Late') {
@@ -1518,7 +1522,7 @@ function handleStartSpectating(elapsedT, serverSegments) {
     for (const id in players) {
         const p = players[id];
         precalculatedTracks[id] = precalculatePathPoints(serverSegments, p.spawnIndex);
-        
+
         const pts = precalculatedTracks[id];
         const path = new Path2D();
         for (let i = 0; i < pts.length; i++) {
@@ -1526,6 +1530,15 @@ function handleStartSpectating(elapsedT, serverSegments) {
             else path.lineTo(pts[i].x, pts[i].y);
         }
         precalculatedPaths[id] = path;
+
+        // Seed every runner onto the chart. `players` came from the lobby `init` snapshot, whose
+        // anchor is {0,0,t:0} / dir 0 — extrapolating from that sends the camera and every ghost
+        // off the track in a straight line for the rest of the song.
+        if (p.spectator) {
+            placePlayerOnTrackAtTurn(p, pts, 0);
+        } else {
+            placePlayerOnTrackAtTime(p, pts, elapsedT);
+        }
     }
 
     ensureFeedbackAudio();
@@ -1801,19 +1814,44 @@ startGameBtn.addEventListener('click', () => {
  */
 function getSmoothPlayerPosition(p, t, out) {
     const result = out || { x: 0, y: 0 };
-    if (!p.alive || p.finished || t < 0) {
-        result.x = p.x;
-        result.y = p.y;
+    // A stale lobby snapshot has no usable anchor — never extrapolate from it
+    if (!p.alive || p.finished || t < 0 || !p.anchor) {
+        result.x = p.x || 0;
+        result.y = p.y || 0;
         return result;
     }
-    
+
     const elapsed = t - p.anchor.time;
     const dist = elapsed * SPEED_PER_SEC;
-    const dv = DIR_VECS[p.currentDir];
-    
+    const dv = DIR_VECS[p.currentDir] || DIR_VECS[0];
+
     result.x = p.anchor.x + dv.x * dist;
     result.y = p.anchor.y + dv.y * dist;
     return result;
+}
+
+/**
+ * Snap a player onto their precalculated track (client mirror of the server's
+ * placePlayerOnTrackAtTime). Remote player positions are never broadcast — only `turnIndex`
+ * on hit — so this is the only way to give a remote player a valid anchor to extrapolate from.
+ * Anchoring on the turn point (not on t) reproduces the server's straight-line physics exactly.
+ */
+function placePlayerOnTrackAtTime(p, pts, t) {
+    if (!p || !pts || pts.length === 0) return;
+    const idx = findPathIndexAtTime(pts, Math.max(0, t));
+    placePlayerOnTrackAtTurn(p, pts, idx);
+}
+
+function placePlayerOnTrackAtTurn(p, pts, turnIndex) {
+    if (!p || !pts || pts.length === 0) return;
+    const idx = Math.max(0, Math.min(pts.length - 1, turnIndex || 0));
+    const tp = pts[idx];
+    if (!tp) return;
+    p.turnIndex = idx;
+    p.currentDir = tp.dir;
+    p.x = tp.x;
+    p.y = tp.y;
+    p.anchor = { x: tp.x, y: tp.y, time: tp.time };
 }
 
 /** Binary search: largest i with pts[i].time <= t */
